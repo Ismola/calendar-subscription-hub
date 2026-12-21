@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { env } from "../env";
 import type { ProviderDefinition } from "./types";
@@ -8,18 +9,24 @@ const configSchema = z.object({
 });
 
 const eventSchema = z.object({
-    uid: z.string().min(1),
-    start: z.iso.datetime({ local: true, offset: true }),
-    end: z.iso.datetime({ local: true, offset: true }).nullable(),
+    uid: z.string().min(1).nullish(),
+    start: z.union([
+        z.iso.datetime({ local: true, offset: true }),
+        z.iso.date(),
+    ]),
+    end: z.union([
+        z.iso.datetime({ local: true, offset: true }),
+        z.iso.date(),
+    ]).nullish(),
     all_day: z.boolean(),
-    summary: z.string(),
-    description: z.string().nullable(),
-    location: z.string().nullable(),
-    status: z.enum(["CONFIRMED", "TENTATIVE", "CANCELLED"]),
+    summary: z.string().nullish(),
+    description: z.string().nullish(),
+    location: z.string().nullish(),
+    status: z.enum(["CONFIRMED", "TENTATIVE", "CANCELLED"]).nullish(),
 });
 
 const calendarSchema = z.object({
-    name: z.string(),
+    name: z.string().nullish(),
     timezone: z.string().refine((value) => {
         try {
             new Intl.DateTimeFormat("en", { timeZone: value });
@@ -27,7 +34,7 @@ const calendarSchema = z.object({
         } catch {
             return false;
         }
-    }, "Zona horaria no valida"),
+    }, "Zona horaria no valida").nullish(),
     events: z.array(eventSchema),
 });
 
@@ -72,7 +79,7 @@ function formatDateProperty(
     property: string,
     value: string,
     allDay: boolean,
-    timezone: string
+    timezone: string | null | undefined
 ): string {
     if (allDay) {
         return `${property};VALUE=DATE:${value.slice(0, 10).replace(/-/g, "")}`;
@@ -80,13 +87,27 @@ function formatDateProperty(
     if (/(Z|[+-]\d{2}:\d{2})$/.test(value)) {
         return `${property}:${new Date(value).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z")}`;
     }
-    // Local timestamps belong to the timezone supplied by Asismetro, not the server.
+    // Keep an upstream floating time floating when it has no timezone metadata.
     const timestamp = value.slice(0, 19).replace(/[-:]/g, "");
-    return `${property};TZID=${timezone}:${timestamp.length === 13 ? `${timestamp}00` : timestamp}`;
+    const formatted = timestamp.length === 13 ? `${timestamp}00` : timestamp;
+    return timezone ? `${property};TZID=${timezone}:${formatted}` : `${property}:${formatted}`;
+}
+
+function eventUid(event: Calendar["events"][number]): string {
+    if (event.uid?.trim()) return event.uid.trim();
+    const identity = [
+        event.start,
+        event.end ?? "",
+        event.all_day ? "all-day" : "timed",
+        event.summary ?? "",
+        event.description ?? "",
+        event.location ?? "",
+    ].join("\u001f");
+    return `asismetro-${createHash("sha256").update(identity).digest("hex")}`;
 }
 
 function buildIcsBody(calendars: Calendar[]): string {
-    const names = [...new Set(calendars.map((calendar) => calendar.name))];
+    const names = [...new Set(calendars.map((calendar) => calendar.name?.trim()).filter(Boolean))];
     const lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -95,22 +116,25 @@ function buildIcsBody(calendars: Calendar[]): string {
         "METHOD:PUBLISH",
         `X-WR-CALNAME:${escapeIcsText(names.join(" / ") || "Asismetro")}`,
     ];
-    if (calendars[0]) lines.push(`X-WR-TIMEZONE:${calendars[0].timezone}`);
+    const timezone = calendars.find((calendar) => calendar.timezone)?.timezone;
+    if (timezone) lines.push(`X-WR-TIMEZONE:${timezone}`);
     const dtstamp = formatDateProperty("DTSTAMP", new Date().toISOString(), false, "UTC");
     const seen = new Set<string>();
     for (const calendar of calendars) {
         for (const event of calendar.events) {
-            if (seen.has(event.uid)) continue;
-            seen.add(event.uid);
-            lines.push("BEGIN:VEVENT", `UID:${escapeIcsText(event.uid)}`, dtstamp);
+            const uid = eventUid(event);
+            if (seen.has(uid)) continue;
+            seen.add(uid);
+            lines.push("BEGIN:VEVENT", `UID:${escapeIcsText(uid)}`, dtstamp);
             lines.push(formatDateProperty("DTSTART", event.start, event.all_day, calendar.timezone));
-            if (event.end !== null) {
+            if (event.end != null) {
                 lines.push(formatDateProperty("DTEND", event.end, event.all_day, calendar.timezone));
             }
-            lines.push(`SUMMARY:${escapeIcsText(event.summary)}`);
-            if (event.description !== null) lines.push(`DESCRIPTION:${escapeIcsText(event.description)}`);
-            if (event.location !== null) lines.push(`LOCATION:${escapeIcsText(event.location)}`);
-            lines.push(`STATUS:${event.status}`, "END:VEVENT");
+            if (event.summary != null) lines.push(`SUMMARY:${escapeIcsText(event.summary)}`);
+            if (event.description != null) lines.push(`DESCRIPTION:${escapeIcsText(event.description)}`);
+            if (event.location != null) lines.push(`LOCATION:${escapeIcsText(event.location)}`);
+            if (event.status != null) lines.push(`STATUS:${event.status}`);
+            lines.push("END:VEVENT");
         }
     }
     lines.push("END:VCALENDAR");

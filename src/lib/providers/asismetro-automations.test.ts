@@ -75,7 +75,7 @@ test("deduplicates overlapping events by upstream UID", async () => {
 
 test("preserves all-day dates, UTC offsets, optional ends and upstream statuses", async () => {
     mockResponse({ status: "OK", message: { actual_calendar: { ...calendar, events: [
-        { ...event, uid: "day", all_day: true, start: "2026-10-10T00:00:00", end: "2026-10-11T00:00:00", status: "TENTATIVE" },
+        { ...event, uid: "day", all_day: true, start: "2026-10-10", end: "2026-10-11", status: "TENTATIVE" },
         { ...event, uid: "offset", start: "2026-10-10T09:00:00+02:00", end: "2026-10-10T10:00:00Z", status: "CANCELLED" },
         { ...event, uid: "no-end", end: null },
     ] }, next_calendar: null } });
@@ -88,6 +88,50 @@ test("preserves all-day dates, UTC offsets, optional ends and upstream statuses"
     assert.match(ics, /STATUS:CANCELLED/);
     const noEnd = ics.split("BEGIN:VEVENT").find((block) => block.includes("UID:no-end"))!;
     assert.doesNotMatch(noEnd, /DTEND/);
+});
+
+test("accepts nullable metadata and date-only values returned by Asismetro", async () => {
+    const asismetroCalendar = {
+        name: null,
+        timezone: null,
+        events: [
+            {
+                uid: null,
+                start: "2026-10-10",
+                end: "2026-10-11",
+                all_day: true,
+                summary: null,
+                description: null,
+                location: null,
+                status: null,
+            },
+            {
+                uid: null,
+                start: "2026-10-20T09:00:00",
+                end: null,
+                all_day: false,
+                summary: null,
+                description: null,
+                location: null,
+                status: null,
+            },
+        ],
+    };
+    mockResponse({ status: "OK", message: {
+        actual_calendar: asismetroCalendar,
+        next_calendar: asismetroCalendar,
+    } });
+
+    const { icsBody } = await provider.sync({}, credentials);
+    assert.match(icsBody, /X-WR-CALNAME:Asismetro/);
+    assert.doesNotMatch(icsBody, /X-WR-TIMEZONE:/);
+    assert.match(icsBody, /DTSTART;VALUE=DATE:20261010/);
+    assert.match(icsBody, /DTEND;VALUE=DATE:20261011/);
+    assert.match(icsBody, /DTSTART:20261020T090000/);
+    assert.doesNotMatch(icsBody, /TZID=/);
+    assert.doesNotMatch(icsBody, /SUMMARY:|DESCRIPTION:|LOCATION:|STATUS:/);
+    assert.equal((icsBody.match(/BEGIN:VEVENT/g) ?? []).length, 2);
+    assert.equal((unfold(icsBody).match(/UID:asismetro-[a-f0-9]{64}/g) ?? []).length, 2);
 });
 
 test("escapes text and folds Unicode lines at 75 UTF-8 octets", async () => {
